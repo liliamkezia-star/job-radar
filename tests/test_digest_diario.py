@@ -121,7 +121,13 @@ def test_fila_vazia_marca_o_dia_sem_mandar_mensagem(cenario, monkeypatch):
 
 def test_respeita_hora_configurada_quando_nao_e_zero(cenario, monkeypatch):
     """Se DIGEST_HORA_UTC for 21, ciclo que termina as 20h ainda nao envia;
-    o primeiro depois das 21h envia."""
+    o primeiro depois das 21h envia.
+
+    O metadado de ONTEM e parte do cenario desde 03/12/2026: a regra de
+    hora vale em DIA NORMAL. Sem envio anterior nenhum, a rede de 24h
+    (no fim deste arquivo) manda fora de hora de proposito — fila presa
+    por falta de primeiro envio ja custou 408 vagas uma vez."""
+    cenario["metadados"]["digest_ultimo_dia_brasil"] = "2026-08-17"
     monkeypatch.setattr(main, "DIGEST_HORA_UTC", 21)
     _rodar(monkeypatch, hora_utc=20)
     assert cenario["enviadas"] == []
@@ -139,6 +145,8 @@ def test_hora_configurada_entrega_de_manha_e_nao_de_madrugada(cenario, monkeypat
     from core.config import DIGEST_HORA_UTC
 
     monkeypatch.setattr(main, "DIGEST_HORA_UTC", DIGEST_HORA_UTC)
+    # Dia normal: digest de ontem entregue. (Ver nota no teste acima.)
+    cenario["metadados"]["digest_ultimo_dia_brasil"] = "2026-08-17"
 
     _rodar(monkeypatch, hora_utc=4)   # 01h da manha em Brasilia
     assert cenario["enviadas"] == [], "digest nao pode chegar de madrugada"
@@ -299,3 +307,79 @@ def test_ruido_de_nota_baixa_continua_no_digest():
         modalidade="Remoto",
     )
     assert vaga.pontuar_relevancia(PERFIL_BR.regras) < LIMIAR_DIGEST_IMEDIATO
+
+
+# --------------------------------------------------------------------------
+# A REDE DE 24H (03/12/2026)
+#
+# MEDIDO em producao: digest parado 3 dias, 26 vagas presas, metadado em
+# 2026-11-30. Causa: o GitHub Actions passou a disparar o agendamento ~1x
+# por dia em vez de 8, e os unicos ciclos de 01, 02 e 03/12 terminaram as
+# 05:26, 01:02 e 01:31 UTC — todos antes de DIGEST_HORA_UTC = 9.
+#
+# A regra de hora continua valendo em dia normal (a usuaria escolheu receber
+# de manha). O que muda: dia PULADO nao espera mais a hora certa voltar.
+# --------------------------------------------------------------------------
+
+def _rodar_com_hora_real(cenario, monkeypatch, hora_utc, dia, ultimo):
+    from core.config import DIGEST_HORA_UTC as HORA_REAL
+
+    monkeypatch.setattr(main, "DIGEST_HORA_UTC", HORA_REAL)
+    if ultimo is not None:
+        cenario["metadados"]["digest_ultimo_dia_brasil"] = ultimo
+    _rodar(monkeypatch, hora_utc=hora_utc, dia=dia)
+
+
+def test_dia_pulado_manda_mesmo_de_madrugada(cenario, monkeypatch):
+    """O caso real de 03/12: ultimo envio em 30/11, unico ciclo do dia
+    terminando 01h UTC. Antes ficava preso; agora sai."""
+    _rodar_com_hora_real(cenario, monkeypatch, hora_utc=1, dia=20, ultimo="2026-08-18")
+    assert len(cenario["enviadas"]) == 1
+    assert cenario["metadados"]["digest_ultimo_dia_brasil"] == "2026-08-20"
+
+
+def test_dia_normal_continua_esperando_a_manha(cenario, monkeypatch):
+    """A escolha da usuaria segue de pe: enviou ontem, hoje de madrugada
+    ainda NAO manda — espera a hora configurada."""
+    _rodar_com_hora_real(cenario, monkeypatch, hora_utc=1, dia=19, ultimo="2026-08-18")
+    assert cenario["enviadas"] == []
+
+
+def test_dia_normal_manda_quando_chega_a_hora(cenario, monkeypatch):
+    _rodar_com_hora_real(cenario, monkeypatch, hora_utc=1, dia=19, ultimo="2026-08-18")
+    _rodar_com_hora_real(cenario, monkeypatch, hora_utc=10, dia=19, ultimo=None)
+    assert len(cenario["enviadas"]) == 1
+
+
+def test_nunca_enviou_conta_como_dia_pulado(cenario, monkeypatch):
+    """Era este o buraco da versao anterior: a rede exigia envio anterior,
+    entao dependia exatamente daquilo que deveria consertar. 408 vagas
+    ficaram presas por causa disso."""
+    assert cenario["metadados"] == {}
+    _rodar_com_hora_real(cenario, monkeypatch, hora_utc=2, dia=18, ultimo=None)
+    assert len(cenario["enviadas"]) == 1
+
+
+def test_metadado_ilegivel_nao_prende_a_fila(cenario, monkeypatch):
+    _rodar_com_hora_real(cenario, monkeypatch, hora_utc=2, dia=18, ultimo="banana")
+    assert len(cenario["enviadas"]) == 1
+
+
+def test_a_rede_nao_dispara_duas_vezes_no_mesmo_dia(cenario, monkeypatch):
+    _rodar_com_hora_real(cenario, monkeypatch, hora_utc=1, dia=20, ultimo="2026-08-18")
+    _rodar_com_hora_real(cenario, monkeypatch, hora_utc=3, dia=20, ultimo=None)
+    _rodar_com_hora_real(cenario, monkeypatch, hora_utc=11, dia=20, ultimo=None)
+    assert len(cenario["enviadas"]) == 1
+
+
+@pytest.mark.parametrize("ultimo,espera_envio", [
+    ("2026-08-17", True),    # anteontem — pulou um dia
+    ("2026-08-16", True),    # mais velho ainda
+    ("2026-08-18", False),   # ontem — dia normal, espera a manha
+])
+def test_a_fronteira_e_ontem(cenario, monkeypatch, ultimo, espera_envio):
+    """Ontem NAO e dia pulado; anteontem e. A fronteira importa: errar pra
+    um lado manda digest de madrugada todo dia, errar pro outro mantem a
+    fila presa."""
+    _rodar_com_hora_real(cenario, monkeypatch, hora_utc=1, dia=19, ultimo=ultimo)
+    assert bool(cenario["enviadas"]) is espera_envio

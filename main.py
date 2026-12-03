@@ -150,6 +150,24 @@ def _enviar_heartbeat_diario(
     definir_metadado(chave, hoje)
 
 
+def _pulou_um_dia(ultimo_dia_iso: str | None, hoje) -> bool:
+    """True quando o digest ja perdeu um dia inteiro — ai sai fora de hora.
+
+    Sem registro nenhum tambem conta como "pulou": e o estado de quem nunca
+    recebeu o primeiro digest, e foi justamente esse caso que deixou 408
+    vagas presas na versao anterior deste codigo.
+    """
+    if not ultimo_dia_iso:
+        return True
+    try:
+        ultimo = date.fromisoformat(ultimo_dia_iso)
+    except ValueError:
+        # Metadado ilegivel: tratar como "nunca enviou" em vez de travar a
+        # fila por causa de um valor estranho.
+        return True
+    return (hoje - ultimo).days > 1
+
+
 def _enviar_digest_diario(perfil: Perfil):
     """No máximo 1 digest por dia (por perfil) — ver item 08. Junta tudo
     que ficou digest_pendente=1 desde o último envio (pode ser de vários
@@ -208,7 +226,24 @@ def _enviar_digest_diario(perfil: Perfil):
     #
     # Continua no máximo 1 por dia: o metadado só é gravado depois do
     # envio confirmado, e a checagem acima corta o resto do dia.
-    if agora.hour < DIGEST_HORA_UTC:
+    # A REDE DE 24H, DE VOLTA — e o motivo de ela ter que existir.
+    #
+    # MEDIDO em 03/12/2026: o digest ficou 3 dias sem sair (metadado parado
+    # em 2026-11-30) com 26 vagas presas na fila. Nenhuma linha de codigo
+    # quebrou: o GitHub Actions passou a disparar o agendamento ~1x por dia
+    # em vez de 8, e os unicos ciclos de 01, 02 e 03/12 terminaram as 05:26,
+    # 01:02 e 01:31 UTC — todos ANTES de DIGEST_HORA_UTC. A regra "so depois
+    # das 9h UTC" e correta com ciclo de 3 em 3 horas e vira uma prisao
+    # quando o unico ciclo do dia cai de madrugada.
+    #
+    # Esta e a mesma rede que existia antes e foi removida quando a condicao
+    # de hora foi reescrita. Ela volta sem o defeito que tinha: NAO exige
+    # envio anterior registrado (era isso que a fazia depender exatamente
+    # daquilo que deveria consertar).
+    #
+    # A granularidade e o dia, nao a hora, porque o metadado guarda data.
+    # "Pulou um dia inteiro" = o ultimo envio e mais velho que ontem.
+    if agora.hour < DIGEST_HORA_UTC and not _pulou_um_dia(obter_metadado(chave), hoje):
         return
 
     vagas_pendentes = obter_vagas_pendentes_digest(perfil.chave)
