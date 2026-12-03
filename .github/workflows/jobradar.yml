@@ -25,7 +25,26 @@ on:
   # daqui), e exige o computador ligado -- entao voltou pro automatico.
   # Um lugar por vez, sempre: ver a nota do data/jobs.db acima.
   schedule:
-    - cron: "0 */3 * * *"
+    # MEDIDO em 03/12/2026: o cron pede 8 ciclos por dia e o GitHub entrega
+    # 2,6. Contados pelos horarios reais das execucoes, #544 (10/nov 18:09)
+    # a #602 (02/dez 22:31): 58 execucoes em 22,2 dias. Espacamento de 7 a 9
+    # horas em vez de 3 — e nos dias 01, 02 e 03/12, um ciclo por dia.
+    #
+    # Nao e defeito daqui: as 602 execucoes terminaram com sucesso, duram
+    # 25-30 min, o timeout de 150 nunca chegou perto e a concorrencia nao
+    # bloqueia (ciclo de 26 min nao encosta no proximo de 3h).
+    #
+    # A documentacao do GitHub diz que agendamento "can be delayed during
+    # periods of high loads" e que "High load times include the start of
+    # every hour" — e recomenda, com todas as letras: "To decrease the
+    # chance of delay, schedule your workflow to run at a different time of
+    # the hour". O minuto 0 era exatamente o pior lugar possivel.
+    #
+    # Por isso o 17. CRITERIO DE AVALIACAO, escrito antes do resultado: se
+    # em uma semana a media de ciclos/dia nao subir dos 2,6 medidos hoje, a
+    # mudanca nao resolveu e o minuto volta a ser escolha indiferente — o
+    # problema estaria na fila do GitHub, nao no horario.
+    - cron: "17 */3 * * *"
   workflow_dispatch: {}
 
 concurrency:
