@@ -4,6 +4,12 @@ __pycache__/
 *.pyc
 .env
 *.log
+# ETAPA 2 (03/12/2026): o banco saiu do git. Dois motivos medidos:
+# o historico de busca morava num repositorio PUBLICO, e rodada local
+# perdia registro (git checkout -- . devolvia o banco ao estado commitado
+# e vaga ja avisada voltava a ser inedita). Agora ele vive no cache do
+# GitHub Actions, com artifact de 30 dias como recuperacao.
+data/jobs.db
 data/*.db-journal
 data/*.db-wal
 data/*.db-shm

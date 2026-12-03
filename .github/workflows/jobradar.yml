@@ -51,8 +51,13 @@ concurrency:
   group: jobradar-cycle
   cancel-in-progress: false
 
+# ETAPA 2 (03/12/2026): o robo NAO escreve mais no repositorio, entao nao
+# precisa mais de permissao de escrita. Isso nao e burocracia: em 18/08 um
+# passo de commit deste workflow reverteu main.py e core/config.py em
+# producao (commit 75de7b6) durante uma reescrita de historico. Tirar a
+# permissao remove a possibilidade, nao so a intencao.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   buscar-vagas:
@@ -107,7 +112,17 @@ jobs:
       # estado/jobs.db e caminho SEPARADO de data/jobs.db de proposito: se os
       # dois fossem o mesmo, a restauracao do cache sobrescreveria o banco do
       # repositorio e esta etapa deixaria de ser inofensiva.
-      - name: "Restaurar o cache do banco (etapa 1 — so medicao)"
+      # ETAPA 2: o cache deixa de ser medicao e vira a MORADIA do banco.
+      #
+      # O caminho continua estado/jobs.db, e isso NAO e sobra da etapa 1: o
+      # actions/cache restaura cada arquivo no caminho em que ele foi
+      # salvo. Os caches ja semeados desde outubro guardam estado/jobs.db;
+      # pedir restauracao "em data/jobs.db" nao moveria nada de lugar, e o
+      # primeiro ciclo depois desta mudanca encontraria data/jobs.db
+      # ausente — ou seja, quebraria pela guarda estrita, por minha causa e
+      # nao por problema real. Entao restaura onde esta e COPIA no passo
+      # seguinte.
+      - name: Restaurar o banco do cache
         id: cache-do-banco
         uses: actions/cache/restore@v4
         with:
@@ -115,39 +130,44 @@ jobs:
           key: jobs-db-${{ github.run_id }}
           restore-keys: jobs-db-
 
-      - name: Comparar o banco do cache com o do repositorio
+      # ETAPA 2: nao ha mais com o que comparar — o banco do git acabou. O
+      # que esta pergunta responde agora e "o cache veio?", e o numero de
+      # vagas e o sinal de que veio INTEIRO. Vagas de menos aqui e o aviso
+      # antecipado de enxurrada de notificacao.
+      - name: Pôr o banco do cache no lugar e conferir
         run: |
+          if [ -f estado/jobs.db ]; then
+            mkdir -p data
+            cp estado/jobs.db data/jobs.db
+          fi
           echo "cache-hit        : ${{ steps.cache-do-banco.outputs.cache-hit }}"
           echo "chave encontrada : ${{ steps.cache-do-banco.outputs.cache-matched-key }}"
           python - <<'PY'
           import os, sqlite3
 
-          def contar(caminho):
-              if not os.path.exists(caminho) or os.path.getsize(caminho) == 0:
-                  return "ausente ou vazio"
-              try:
-                  with sqlite3.connect(caminho) as conexao:
-                      return conexao.execute("SELECT COUNT(*) FROM vagas_vistas").fetchone()[0]
-              except Exception as erro:
-                  return f"erro ao abrir: {erro}"
-
-          do_git = contar("data/jobs.db")
-          do_cache = contar("estado/jobs.db")
-          print(f"vagas no banco do repositorio: {do_git}")
-          print(f"vagas no banco do cache      : {do_cache}")
-          if do_cache == "ausente ou vazio":
-              print("LEITURA: cache ainda nao semeado (esperado na primeira execucao).")
-          elif do_git == do_cache:
-              print("LEITURA: cache em dia. A etapa 2 pode ir.")
+          caminho = "data/jobs.db"
+          if not os.path.exists(caminho) or os.path.getsize(caminho) == 0:
+              print("BANCO AUSENTE. O ciclo vai PARAR no proximo passo, de proposito:")
+              print("JOBRADAR_EXIGIR_BANCO_EXISTENTE=1 impede que 6 mil vagas ja")
+              print("avisadas virem 'novas' de uma vez.")
+              print("RECUPERACAO: baixe o artifact jobradar-banco-<N> da ultima")
+              print("execucao boa (ficam 30 dias), descompacte em data/jobs.db e")
+              print("rode o workflow pela mao (Run workflow) pra semear o cache.")
           else:
-              print("LEITURA: os dois DIVERGEM. Investigar ANTES da etapa 2 — "
-                    "trocar pelo cache agora renotificaria a diferenca.")
+              with sqlite3.connect(caminho) as conexao:
+                  total = conexao.execute("SELECT COUNT(*) FROM vagas_vistas").fetchone()[0]
+              print(f"banco restaurado: {total} vagas, {os.path.getsize(caminho)} bytes")
           PY
 
       - name: Rodar JobRadar (um ciclo de cada perfil)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # ETAPA 2: a guarda estrita. Sem banco, iniciar_db() levanta
+          # BancoVazioSuspeito e o ciclo QUEBRA — em vez de comecar do zero e
+          # renotificar tudo. Quebrar e barulhento e reversivel; enxurrada de
+          # notificacao nao se desfaz.
+          JOBRADAR_EXIGIR_BANCO_EXISTENTE: "1"
         # Antes disso só o perfil Brasil rodava aqui — main_intl.py existia
         # no repositório mas nunca foi chamado pelo workflow, então o
         # pipeline internacional nunca rodou de verdade em produção. Agora é
@@ -175,6 +195,9 @@ jobs:
       # Copia pro caminho do cache em vez de cachear data/jobs.db direto: ver
       # o comentario da etapa 1. Enquanto os dois caminhos forem separados,
       # restaurar o cache nao pode atropelar o banco do repositorio.
+      # A volta do mesmo caminho: o ciclo escreve em data/jobs.db e o cache
+      # guarda estado/jobs.db. A copia aqui e o que faz o banco deste ciclo
+      # chegar no proximo.
       - name: Semear o cache com o banco deste ciclo
         id: semear
         if: always()
@@ -212,73 +235,18 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
-      - name: Salvar vagas já vistas (evita notificação duplicada)
-        run: |
-          git config user.name "jobradar-bot"
-          git config user.email "jobradar-bot@users.noreply.github.com"
-
-          # O banco produzido por ESTA execução, guardado fora da árvore do
-          # repositório. É a única coisa deste run que sobrevive ao passo
-          # abaixo — todo o resto é descartado e retomado do GitHub.
-          if [ ! -f data/jobs.db ]; then
-            echo "data/jobs.db não existe ao fim do ciclo — nada a salvar."
-            exit 1
-          fi
-          cp data/jobs.db "${RUNNER_TEMP:-/tmp}/jobs.db"
-
-          # MEDIDO (18/08): este passo usava
-          #
-          #     git rebase origin/main -X theirs
-          #
-          # pra reenviar quando o push era recusado. Na madrugada de 18/08 o
-          # histórico do repositório foi reescrito enquanto uma execução
-          # estava no ar (ela começou 21h e terminou 23h12). Ao ser recusada,
-          # ela caiu nesse rebase e REAPLICOU commits antigos por cima do
-          # estado novo, com "-X theirs" resolvendo a favor da versão do run.
-          # Resultado: main.py e core/config.py voltaram atrás e duas
-          # correções foram desfeitas em produção — descoberto só quando a
-          # usuária relatou que uma notificação parou de chegar.
-          #
-          # Prova de autoria do commit que reverteu (75de7b6): autor
-          # "liliam" (autoria original preservada no replay) mas committer
-          # "jobradar-bot", no mesmo segundo do commit deste passo.
-          #
-          # O robô não tem motivo NENHUM pra escrever arquivo de código. Em
-          # vez de reaplicar commits em cima do estado remoto, ele agora
-          # ADOTA o estado remoto inteiro e recoloca só o banco por cima.
-          # A diferença importa: reaplicar commit pode trazer junto qualquer
-          # coisa que estava naquele commit; recolocar um arquivo só não
-          # pode. Qualquer commit gerado aqui contém data/jobs.db e mais
-          # nada — verificado em simulação com divergência máxima (duas
-          # correções de código + reescrita de histórico ao mesmo tempo).
-          #
-          # Efeito colateral bom: se alguém enviar correção de código no meio
-          # de um ciclo, o robô passa a INCORPORAR essa correção em vez de
-          # disputar com ela.
-          n=0
-          while :; do
-            git fetch origin main
-            git reset --hard origin/main
-
-            cp "${RUNNER_TEMP:-/tmp}/jobs.db" data/jobs.db
-            git add data/jobs.db
-
-            if git diff --cached --quiet; then
-              echo "Nada novo pra commitar."
-              exit 0
-            fi
-
-            git commit -m "chore: atualiza vagas vistas [skip ci]"
-
-            if git push; then
-              exit 0
-            fi
-
-            n=$((n + 1))
-            if [ "$n" -ge 5 ]; then
-              echo "Push falhou depois de 5 tentativas."
-              exit 1
-            fi
-            echo "Push rejeitado, sincronizando (tentativa $n)..."
-            sleep $((RANDOM % 5 + 1))
-          done
+      # ETAPA 2 (03/12/2026): AQUI FICAVA O PASSO QUE COMMITAVA data/jobs.db
+      # de volta no repositorio. Ele saiu, e com ele os dois problemas que a
+      # etapa 1 foi montada pra resolver:
+      #
+      #   · o historico de busca da usuaria morava num repositorio PUBLICO;
+      #   · rodada local perdia registro — `git checkout -- .` devolvia o
+      #     banco ao estado commitado e vaga ja avisada voltava a ser inedita.
+      #
+      # O banco agora vive no cache do Actions (restaurado no inicio, salvo no
+      # fim) e tem o artifact de 30 dias como rede de recuperacao.
+      #
+      # CRITERIO PRA VOLTAR ATRAS: se o cache falhar duas vezes seguidas, o
+      # ciclo quebra (guarda estrita) em vez de renotificar — e ai a decisao
+      # e entre voltar o banco pro git ou trocar o cache por outro
+      # armazenamento. Quebrar nao perde dado; o artifact tem 30 dias.
